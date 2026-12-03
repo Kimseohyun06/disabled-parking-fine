@@ -16,6 +16,14 @@ def load_collection_rates():  # 엑셀 자료에서 시군별 과태료 징수�
     return collection_rates.to_dict()  # 시군명을 키로 하는 징수율 딕셔너리를 반환합니다.
 
 
+def load_city_unit_prices():  # 엑셀 자료에서 시군별 과거 과태료 1건당 평균 단가를 계산합니다.
+    data = pd.read_excel(DATA_PATH)  # 같은 폴더의 엑셀 파일을 데이터프레임으로 읽습니다.
+    city_totals = data.groupby("시군명")[["과태료부과금액", "위반건수"]].sum()  # 시군별 부과금액과 위반건수를 합산합니다.
+    denominators = city_totals["위반건수"].replace(0, float("nan"))  # 위반건수가 0인 경우의 나눗셈을 결측값으로 처리합니다.
+    unit_prices = city_totals["과태료부과금액"].div(denominators)  # 시군별 부과금액 합계를 위반건수 합계로 나눕니다.
+    return unit_prices.dropna().sort_values(ascending=False).to_dict()  # 단가 높은 순으로 정렬해 시군별 평균 단가를 반환합니다.
+
+
 def predict_fine(model):  # 사용자 입력을 받아 예상 과태료 부과 금액을 계산합니다.
     city_name = input("시군명을 입력하세요: ").strip()  # 시군명을 입력받고 앞뒤 공백을 제거합니다.
     if not city_name:  # 시군명이 비어 있는지 확인합니다.
@@ -72,18 +80,62 @@ def predict_collection_amounts(model, collection_rates):  # 예상 부과액에 
     print(f"예상 미징수액: 약 {uncollected_amount / 10_000:,.1f}만 원")  # 예상 미징수액을 만 원 단위로 출력합니다.
 
 
+def compare_city_unit_prices(model, city_unit_prices):  # 예상 단가를 시군별 과거 평균 단가와 비교합니다.
+    city_name = input("시군명을 입력하세요: ").strip()  # 시군명을 입력받고 앞뒤 공백을 제거합니다.
+    if not city_name:  # 시군명이 비어 있는지 확인합니다.
+        print("시군명을 입력해 주세요.")  # 빈 시군명 입력에 대한 안내를 출력합니다.
+        return  # 현재 비교를 마치고 메뉴로 돌아갑니다.
+    if city_name not in city_unit_prices:  # 엑셀에 해당 시군의 과거 평균 단가가 있는지 확인합니다.
+        print("엑셀 데이터에 없는 시군명이거나 과거 평균 단가를 계산할 수 없습니다.")  # 비교할 수 없는 시군명을 안내합니다.
+        return  # 현재 비교를 마치고 메뉴로 돌아갑니다.
+    try:  # 기준년도와 위반건수를 숫자로 변환합니다.
+        base_year = float(input("기준년도를 입력하세요: "))  # 기준년도를 숫자로 입력받습니다.
+        violation_count = float(input("위반건수를 입력하세요: "))  # 위반건수를 숫자로 입력받습니다.
+    except ValueError:  # 숫자로 변환할 수 없는 입력을 처리합니다.
+        print("기준년도와 위반건수는 숫자로 입력해 주세요.")  # 잘못된 숫자 입력에 대한 안내를 출력합니다.
+        return  # 현재 비교를 마치고 메뉴로 돌아갑니다.
+    if not math.isfinite(base_year) or not math.isfinite(violation_count):  # 무한대나 NaN 입력인지 확인합니다.
+        print("기준년도와 위반건수에는 유효한 숫자를 입력해 주세요.")  # 유효하지 않은 숫자 입력을 안내합니다.
+        return  # 현재 비교를 마치고 메뉴로 돌아갑니다.
+    if violation_count <= 0:  # 단가를 계산할 수 없는 0 이하의 위반건수인지 확인합니다.
+        print("단가 계산을 위해 위반건수는 0보다 큰 숫자로 입력해 주세요.")  # 위반건수 입력 기준을 안내합니다.
+        return  # 현재 비교를 마치고 메뉴로 돌아갑니다.
+    input_data = pd.DataFrame(  # 입력값을 모델이 요구하는 데이터프레임으로 구성합니다.
+        [[city_name, base_year, violation_count]],  # 입력값을 한 행으로 만듭니다.
+        columns=FEATURE_COLUMNS,  # 모델 학습 때 사용한 열 이름과 순서를 적용합니다.
+    )  # 예측 입력 데이터프레임 구성을 마칩니다.
+    predicted_amount = float(model.predict(input_data)[0])  # 모델로 예상 과태료 부과금액을 예측합니다.
+    predicted_unit_price = predicted_amount / violation_count  # 예상 부과금액을 위반건수로 나눠 예상 단가를 계산합니다.
+    historical_unit_price = float(city_unit_prices[city_name])  # 해당 시군의 과거 평균 단가를 가져옵니다.
+    city_ranks = {name: rank for rank, name in enumerate(city_unit_prices, start=1)}  # 정렬된 시군 목록을 1위부터 순위로 변환합니다.
+    rank = city_ranks[city_name]  # 입력한 시군의 과거 평균 단가 순위를 가져옵니다.
+    city_count = len(city_ranks)  # 순위를 비교할 전체 시군 수를 계산합니다.
+    if rank <= city_count / 3:  # 전체 시군 중 상위 3분의 1에 해당하는지 확인합니다.
+        rating = "상"  # 상위 3분의 1 판정을 지정합니다.
+    elif rank <= city_count * 2 / 3:  # 전체 시군 중 중간 3분의 1에 해당하는지 확인합니다.
+        rating = "중"  # 중간 3분의 1 판정을 지정합니다.
+    else:  # 나머지 시군을 하위 3분의 1로 처리합니다.
+        rating = "하"  # 하위 3분의 1 판정을 지정합니다.
+    print(f"예상 단가: {predicted_unit_price:,.1f}원/건")  # 예상 과태료 단가를 원 단위로 출력합니다.
+    print(f"과거 평균 단가: {historical_unit_price:,.1f}원/건")  # 과거 평균 단가를 원 단위로 출력합니다.
+    print(f"과거 평균 단가 순위: {rank}위 / {city_count}개 시군")  # 해당 시군의 전체 순위를 출력합니다.
+    print(f"판정: {rating}")  # 단가 순위에 따른 판정을 출력합니다.
+
+
 def main():  # 반복 메뉴를 실행하는 CLI의 시작점입니다.
     model = joblib.load(MODEL_PATH)  # 같은 폴더의 model.joblib 파일에서 모델을 불러옵니다.
     collection_rates = load_collection_rates()  # 엑셀에서 시군별 징수율을 한 번 계산합니다.
+    city_unit_prices = load_city_unit_prices()  # 엑셀에서 시군별 과거 평균 단가를 한 번 계산합니다.
     while True:  # 사용자가 종료를 선택할 때까지 메뉴를 반복합니다.
         print("\n메뉴")  # 메뉴 제목을 출력합니다.
         print("1. 예상 과태료 부과금액 예측")  # 첫 번째 기능을 출력합니다.
         print("2. 예상 징수액·미징수액 계산")  # 두 번째 기능을 출력합니다.
+        print("3. 위반 1건당 과태료 단가 비교")  # 세 번째 기능을 출력합니다.
         print("0. 종료")  # 종료 메뉴를 출력합니다.
         try:  # 메뉴 입력을 정수로 변환합니다.
             menu_choice = int(input("메뉴 번호를 입력하세요: "))  # 메뉴 번호를 입력받습니다.
         except ValueError:  # 숫자가 아닌 메뉴 입력을 처리합니다.
-            print("메뉴 번호는 0, 1 또는 2의 숫자로 입력해 주세요.")  # 잘못된 메뉴 입력을 안내합니다.
+            print("메뉴 번호는 0, 1, 2 또는 3의 숫자로 입력해 주세요.")  # 잘못된 메뉴 입력을 안내합니다.
             continue  # 메뉴를 다시 출력합니다.
         if menu_choice == 0:  # 종료 메뉴를 선택했는지 확인합니다.
             print("프로그램을 종료합니다.")  # 종료 안내를 출력합니다.
@@ -92,8 +144,10 @@ def main():  # 반복 메뉴를 실행하는 CLI의 시작점입니다.
             predict_fine(model)  # 입력을 받아 예측 결과를 출력합니다.
         elif menu_choice == 2:  # 징수액과 미징수액 계산 메뉴를 선택했는지 확인합니다.
             predict_collection_amounts(model, collection_rates)  # 입력을 받아 예상 징수액과 미징수액을 출력합니다.
+        elif menu_choice == 3:  # 위반 1건당 과태료 단가 비교 메뉴를 선택했는지 확인합니다.
+            compare_city_unit_prices(model, city_unit_prices)  # 입력을 받아 예상 단가와 과거 평균 단가를 비교합니다.
         else:  # 메뉴에 없는 숫자를 입력했는지 확인합니다.
-            print("0, 1 또는 2를 선택해 주세요.")  # 올바른 메뉴 번호를 안내합니다.
+            print("0, 1, 2 또는 3을 선택해 주세요.")  # 올바른 메뉴 번호를 안내합니다.
 
 
 if __name__ == "__main__":  # 이 파일을 직접 실행했을 때 CLI를 시작합니다.
